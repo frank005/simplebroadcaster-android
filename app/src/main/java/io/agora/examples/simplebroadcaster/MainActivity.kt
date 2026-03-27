@@ -50,6 +50,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlin.math.abs
+
+/** Shows whole seconds without a trailing .0 (e.g. 1.0 → "1"); keeps decimals like 1.5. */
+private fun formatDoubleField(d: Double, emptyWhenZero: Boolean = false): String {
+    if (emptyWhenZero && d == 0.0) return ""
+    if (abs(d - d.toLong().toDouble()) < 1e-9) return d.toLong().toString()
+    return d.toString()
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -263,7 +271,7 @@ private fun BroadcasterApp() {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             OutlinedTextField(
-                value = if (config.hostPublishDurationSec == 0.0) "" else config.hostPublishDurationSec.toString(),
+                value = formatDoubleField(config.hostPublishDurationSec, emptyWhenZero = true),
                 onValueChange = { v ->
                     config = config.copy(
                         hostPublishDurationSec = v.toDoubleOrNull() ?: 0.0
@@ -274,7 +282,7 @@ private fun BroadcasterApp() {
                 singleLine = true
             )
             OutlinedTextField(
-                value = config.hostRejoinIntervalSec.toString(),
+                value = formatDoubleField(config.hostRejoinIntervalSec),
                 onValueChange = { v ->
                     config = config.copy(hostRejoinIntervalSec = v.toDoubleOrNull() ?: 0.0)
                 },
@@ -283,7 +291,7 @@ private fun BroadcasterApp() {
                 singleLine = true
             )
             OutlinedTextField(
-                value = config.hostStaggerOffsetSec.toString(),
+                value = formatDoubleField(config.hostStaggerOffsetSec),
                 onValueChange = { v ->
                     config = config.copy(hostStaggerOffsetSec = v.toDoubleOrNull() ?: 0.0)
                 },
@@ -304,7 +312,7 @@ private fun BroadcasterApp() {
             }
             if (config.hostRandomTiming) {
                 OutlinedTextField(
-                    value = if (config.hostPublishMaxSec == 0.0) "" else config.hostPublishMaxSec.toString(),
+                    value = formatDoubleField(config.hostPublishMaxSec, emptyWhenZero = true),
                     onValueChange = { v ->
                         config = config.copy(hostPublishMaxSec = v.toDoubleOrNull() ?: 0.0)
                     },
@@ -313,7 +321,7 @@ private fun BroadcasterApp() {
                     singleLine = true
                 )
                 OutlinedTextField(
-                    value = if (config.hostRejoinMaxSec == 0.0) "" else config.hostRejoinMaxSec.toString(),
+                    value = formatDoubleField(config.hostRejoinMaxSec, emptyWhenZero = true),
                     onValueChange = { v ->
                         config = config.copy(hostRejoinMaxSec = v.toDoubleOrNull() ?: 0.0)
                     },
@@ -325,7 +333,7 @@ private fun BroadcasterApp() {
 
             SectionTitle("Audience join interval")
             OutlinedTextField(
-                value = if (config.audienceJoinIntervalSec == 0.0) "" else config.audienceJoinIntervalSec.toString(),
+                value = formatDoubleField(config.audienceJoinIntervalSec, emptyWhenZero = true),
                 onValueChange = { v ->
                     config = config.copy(audienceJoinIntervalSec = v.toDoubleOrNull() ?: 0.0)
                 },

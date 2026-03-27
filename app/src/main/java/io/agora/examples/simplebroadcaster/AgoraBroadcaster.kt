@@ -89,18 +89,18 @@ class AgoraBroadcaster(private val appContext: Context) {
 
         override fun onJoinChannelSuccess(channel: String?, uid: Int, elapsed: Int) {
             post {
-                appendLog("didJoinChannel: $channel, uid: $uid")
                 val inflight = stringRejoinInFlight
                 if (inflight != null) {
                     stringRejoinInFlight = null
                     val idx = inflight.hostIndex
+                    val account = inflight.config.stringAccountForHost(idx)
+                    appendLog("didJoinChannel: $channel, account=$account, mappedUid=$uid (string accounts still get a numeric uid from the SDK)")
                     if (idx < connectionSlots.size) {
                         connectionSlots[idx] = RtcConnection().apply {
                             channelId = channel ?: ""
                             localUid = uid
                         }
                     }
-                    appendLog("Host $idx rejoined channel (cycling)")
                     val cfg = inflight.config
                     if (cfg.publishCamera &&
                         !usesReplicateCustomVideo(cfg) &&
@@ -114,19 +114,28 @@ class AgoraBroadcaster(private val appContext: Context) {
                 }
                 if (awaitingStringUidFinalization && connectionSlots.isNotEmpty()) {
                     val idx = stringUidJoinOrder.pollFirst() ?: return@post
+                    val cfg = lastConfigForJoin
+                    val account = when {
+                        cfg == null -> "?"
+                        idx < cfg.hostsCount -> cfg.stringAccountForHost(idx)
+                        else -> cfg.stringAccountForAudience(idx - cfg.hostsCount)
+                    }
+                    appendLog("didJoinChannel: $channel, account=$account, mappedUid=$uid (string accounts still get a numeric uid from the SDK)")
                     if (idx < connectionSlots.size) {
                         connectionSlots[idx] = RtcConnection().apply {
                             channelId = channel ?: ""
                             localUid = uid
                         }
-                        lastConfigForJoin?.let { tryFinalizeStringUidConnections(it) }
+                        cfg?.let { tryFinalizeStringUidConnections(it) }
                     }
+                } else if (!awaitingStringUidFinalization) {
+                    appendLog("didJoinChannel: $channel, localUid=$uid (numeric join)")
                 }
             }
         }
 
         override fun onUserJoined(uid: Int, elapsed: Int) {
-            post { appendLog("Remote user joined: $uid") }
+            post { appendLog("Remote user joined: uid=$uid (SDK always reports numeric UIDs)") }
         }
 
         override fun onUserOffline(uid: Int, reason: Int) {
