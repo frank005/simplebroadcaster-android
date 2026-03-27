@@ -65,6 +65,21 @@ data class TestConfiguration(
     val hostsCount: Int = 1,
     val audiencesCount: Int = 0,
     val audienceType: AudienceType = AudienceType.INTERACTIVE,
+    /** Seconds between each audience join (web: audienceJoinInterval). 0 = all at once after hosts. */
+    val audienceJoinIntervalSec: Double = 0.0,
+    /** Seconds each host publishes before leaving when cycling; 0 = no cycling (web: hostPublishDuration). */
+    val hostPublishDurationSec: Double = 0.0,
+    /** Seconds between leave and rejoin when cycling (web: hostRejoinInterval). */
+    val hostRejoinIntervalSec: Double = 0.0,
+    /** Each host N delays its first cycle by N × this many seconds (web: hostStaggerOffset). */
+    val hostStaggerOffsetSec: Double = 0.0,
+    val hostRandomTiming: Boolean = false,
+    /** When [hostRandomTiming], max publish duration; 0 = use min only. */
+    val hostPublishMaxSec: Double = 0.0,
+    /** When [hostRandomTiming], max rejoin gap; 0 = use min only. */
+    val hostRejoinMaxSec: Double = 0.0,
+    /** Comma-separated region keys (same names as web geofence multi-select). Union bitmask at engine init. */
+    val geoRegionsCsv: String = "",
     val publishAudio: Boolean = true,
     val useSyntheticAudio: Boolean = true,
     val publishCamera: Boolean = false,
@@ -88,4 +103,10 @@ data class TestConfiguration(
 
     fun stringAccountForAudience(index: Int): String =
         "${sanitizedStringUidPrefix()}-${hostsCount + index}"
+
+    fun hostCyclingEnabled(): Boolean =
+        hostsCount > 0 && (hostPublishDurationSec > 0 || hostRandomTiming)
+
+    fun parsedGeoRegionKeys(): List<String> =
+        geoRegionsCsv.split(",").map { it.trim().uppercase() }.filter { it.isNotEmpty() }
 }

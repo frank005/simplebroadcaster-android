@@ -21,7 +21,9 @@ import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.max
 import kotlin.math.sin
+import kotlin.random.Random
 
 data class BroadcasterUiState(
     val isRunning: Boolean = false,
@@ -46,9 +48,14 @@ class AgoraBroadcaster(private val appContext: Context) {
 
     private var countdownTimer: Runnable? = null
     private var toneTimer: Runnable? = null
-    private val activeConnections = mutableListOf<RtcConnection>()
+    /** Fixed layout: indices `0..hostsCount-1` are hosts, `hostsCount..` are audiences. */
+    private var connectionSlots: Array<RtcConnection?> = emptyArray()
     private var remoteVideoDisplayConnection: RtcConnection? = null
-    private var pendingConnectionSlots: Array<RtcConnection?> = emptyArray()
+    private var hostUidAtIndex = IntArray(0)
+    private var nextAudienceUid: Int = 0
+    private var hostCycleAborted = false
+    private var hostPublishingActive = BooleanArray(0)
+    private val scheduledRunnables = mutableListOf<Runnable>()
 
     private val syntheticAudioTrackIds = mutableListOf<Int>()
     private val tonePhases = mutableListOf<Double>()
@@ -63,6 +70,15 @@ class AgoraBroadcaster(private val appContext: Context) {
     private var awaitingStringUidFinalization = false
     private val stringUidJoinOrder = java.util.ArrayDeque<Int>()
 
+    private data class PendingStringRejoin(
+        val config: TestConfiguration,
+        val hostIndex: Int,
+        val onJoined: Runnable
+    )
+
+    private val stringRejoinQueue = ArrayDeque<PendingStringRejoin>()
+    private var stringRejoinInFlight: PendingStringRejoin? = null
+
     private val engineEx: RtcEngineEx?
         get() = rtcEngine as? RtcEngineEx
 
@@ -74,10 +90,32 @@ class AgoraBroadcaster(private val appContext: Context) {
         override fun onJoinChannelSuccess(channel: String?, uid: Int, elapsed: Int) {
             post {
                 appendLog("didJoinChannel: $channel, uid: $uid")
-                if (awaitingStringUidFinalization && pendingConnectionSlots.isNotEmpty()) {
+                val inflight = stringRejoinInFlight
+                if (inflight != null) {
+                    stringRejoinInFlight = null
+                    val idx = inflight.hostIndex
+                    if (idx < connectionSlots.size) {
+                        connectionSlots[idx] = RtcConnection().apply {
+                            channelId = channel ?: ""
+                            localUid = uid
+                        }
+                    }
+                    appendLog("Host $idx rejoined channel (cycling)")
+                    val cfg = inflight.config
+                    if (cfg.publishCamera &&
+                        !usesReplicateCustomVideo(cfg) &&
+                        idx == 0
+                    ) {
+                        rtcEngine?.startPreview()
+                    }
+                    inflight.onJoined.run()
+                    drainStringRejoinQueue()
+                    return@post
+                }
+                if (awaitingStringUidFinalization && connectionSlots.isNotEmpty()) {
                     val idx = stringUidJoinOrder.pollFirst() ?: return@post
-                    if (idx < pendingConnectionSlots.size) {
-                        pendingConnectionSlots[idx] = RtcConnection().apply {
+                    if (idx < connectionSlots.size) {
+                        connectionSlots[idx] = RtcConnection().apply {
                             channelId = channel ?: ""
                             localUid = uid
                         }
@@ -135,6 +173,12 @@ class AgoraBroadcaster(private val appContext: Context) {
         updateState { it.copy(logs = it.logs + line) }
     }
 
+    private fun usesReplicateCustomVideo(config: TestConfiguration): Boolean =
+        config.publishCamera &&
+            config.hostsCount >= 1 &&
+            config.replicateCameraToAllHostsViaCustomVideo &&
+            sharedCustomVideoTrackIds.size == config.hostsCount
+
     fun startTest(configuration: TestConfiguration) {
         if (_uiState.value.isRunning) {
             appendLog("Test is already running")
@@ -149,19 +193,23 @@ class AgoraBroadcaster(private val appContext: Context) {
             appendLog("Configure at least one host or audience")
             return
         }
-
         updateState { it.copy(isStarting = true, statusText = "Starting…") }
         try {
-            if (configuration.publishCamera && configuration.hostsCount > 2) {
+            if (configuration.publishCamera && configuration.hostsCount > 0) {
                 if (configuration.replicateCameraToAllHostsViaCustomVideo) {
                     appendLog("Video: one camera feed is replicated to each host via custom video tracks.")
-                } else {
+                } else if (configuration.hostsCount > 2) {
                     appendLog("Video: at most two SDK camera streams (primary + secondary). Hosts 3+ are audio-only.")
                 }
             }
 
+            hostCycleAborted = false
+            scheduledRunnables.clear()
+            hostPublishingActive = BooleanArray(configuration.hostsCount) { true }
+            hostUidAtIndex = IntArray(configuration.hostsCount)
+
             configureEngine(configuration)
-            joinAllConnections(configuration)
+            runJoinSequence(configuration)
             startSharedCameraVideoIfNeeded(configuration)
             startSyntheticTonePumpIfNeeded(configuration)
             beginCountdownTimer(configuration.testDurationSeconds)
@@ -191,6 +239,9 @@ class AgoraBroadcaster(private val appContext: Context) {
     }
 
     fun stopTest() {
+        hostCycleAborted = true
+        scheduledRunnables.forEach { mainHandler.removeCallbacks(it) }
+        scheduledRunnables.clear()
         countdownTimer?.let { mainHandler.removeCallbacks(it) }
         countdownTimer = null
         toneTimer?.let { mainHandler.removeCallbacks(it) }
@@ -209,6 +260,8 @@ class AgoraBroadcaster(private val appContext: Context) {
 
     private fun teardownEngine() {
         val engine = rtcEngine ?: return
+        stringRejoinQueue.clear()
+        stringRejoinInFlight = null
         sharedCameraVideoPusher?.stop()
         sharedCameraVideoPusher = null
         for (vid in sharedCustomVideoTrackIds) {
@@ -217,10 +270,10 @@ class AgoraBroadcaster(private val appContext: Context) {
         sharedCustomVideoTrackIds.clear()
         useSecondaryCameraForSecondHost = false
         engine.stopPreview()
-        for (connection in activeConnections.asReversed()) {
-            engineEx?.leaveChannelEx(connection)
+        for (i in connectionSlots.indices.reversed()) {
+            connectionSlots[i]?.let { engineEx?.leaveChannelEx(it) }
         }
-        activeConnections.clear()
+        connectionSlots = emptyArray()
         remoteVideoDisplayConnection = null
         updateState {
             it.copy(
@@ -228,7 +281,6 @@ class AgoraBroadcaster(private val appContext: Context) {
                 videoBindingEpoch = 0
             )
         }
-        pendingConnectionSlots = emptyArray()
         for (tid in syntheticAudioTrackIds) {
             engine.destroyCustomAudioTrack(tid)
         }
@@ -245,13 +297,14 @@ class AgoraBroadcaster(private val appContext: Context) {
             mContext = appContext.applicationContext
             mAppId = config.appId.trim()
             mEventHandler = agoraHandler
+            mAreaCode = GeoMappings.rtcAreaCodeMask(config.parsedGeoRegionKeys())
         }
         rtcEngine = RtcEngine.create(cfg) as RtcEngineEx
         val engine = rtcEngine ?: return
 
         val needsVideo = config.publishCamera && config.hostsCount > 0
         val replicateCustomVideo =
-            config.publishCamera && config.hostsCount >= 2 && config.replicateCameraToAllHostsViaCustomVideo
+            config.publishCamera && config.hostsCount >= 1 && config.replicateCameraToAllHostsViaCustomVideo
         useSecondaryCameraForSecondHost = false
         sharedCustomVideoTrackIds.clear()
 
@@ -316,21 +369,35 @@ class AgoraBroadcaster(private val appContext: Context) {
         }
     }
 
-    private fun joinAllConnections(config: TestConfiguration) {
+    private fun runJoinSequence(config: TestConfiguration) {
         val engine = engineEx ?: return
         if (config.publishAudio && config.useSyntheticAudio && syntheticAudioTrackIds.size != config.hostsCount) {
             return
         }
-        if (config.publishCamera && config.hostsCount >= 2 &&
-            config.replicateCameraToAllHostsViaCustomVideo &&
+        if (config.publishCamera && config.replicateCameraToAllHostsViaCustomVideo &&
             sharedCustomVideoTrackIds.size != config.hostsCount
         ) {
             appendLog("joinChannelEx skipped: custom video track count does not match host count.")
             return
         }
 
-        pendingConnectionSlots = emptyArray()
         lastConfigForJoin = config
+        val audienceGapMs = if (config.useStringUid) {
+            if (config.audienceJoinIntervalSec > 0) {
+                appendLog("Audience join interval ignored with string UID (all clients join at once).")
+            }
+            0L
+        } else {
+            (config.audienceJoinIntervalSec * 1000).toLong().coerceAtLeast(0)
+        }
+
+        val geoKeys = config.parsedGeoRegionKeys()
+        if (geoKeys.isNotEmpty()) {
+            appendLog(
+                "Geofence: applying union of ${geoKeys.size} region(s) at engine init " +
+                    "(web can round-robin per audience; native uses one engine)."
+            )
+        }
 
         if (config.useStringUid) {
             awaitingStringUidFinalization = true
@@ -338,22 +405,34 @@ class AgoraBroadcaster(private val appContext: Context) {
             val total = config.hostsCount + config.audiencesCount
             for (i in 0 until total) stringUidJoinOrder.add(i)
             joinWithStringAccounts(config, engine)
+            return
+        }
+
+        awaitingStringUidFinalization = false
+        if (config.audiencesCount > 0 && audienceGapMs > 0) {
+            joinNumericHostsOnly(config, engine)
+            startHostCycleLoopsIfNeeded(config)
+            scheduleAudienceJoin(config, engine, 0, audienceGapMs)
         } else {
-            awaitingStringUidFinalization = false
-            joinWithNumericUids(config, engine)
+            joinWithNumericUidsSync(config, engine)
+            startHostCycleLoopsIfNeeded(config)
+            remoteVideoDisplayConnection = pickConnectionForRemoteVideoDisplay(config)
+            markRemoteVideoBindingsReady()
         }
     }
 
-    private fun joinWithNumericUids(config: TestConfiguration, engine: RtcEngineEx) {
+    private fun joinNumericHostsOnly(config: TestConfiguration, engine: RtcEngineEx) {
         val token = config.token.trim().ifEmpty { null }
         val channel = config.channelName.trim()
         var nextUid = if (config.uidStart == 0) 100_000 else config.uidStart
 
+        connectionSlots = arrayOfNulls(config.hostsCount + config.audiencesCount)
         for (hostIndex in 0 until config.hostsCount) {
             val connection = RtcConnection().apply {
                 channelId = channel
                 localUid = nextUid
             }
+            hostUidAtIndex[hostIndex] = nextUid
             nextUid += 1
 
             val options = buildHostMediaOptions(config, hostIndex)
@@ -361,7 +440,73 @@ class AgoraBroadcaster(private val appContext: Context) {
             if (code != 0) {
                 appendLog("joinChannelEx (host $hostIndex) failed: $code")
             } else {
-                activeConnections.add(connection)
+                connectionSlots[hostIndex] = connection
+            }
+        }
+        nextAudienceUid = nextUid
+    }
+
+    private fun scheduleAudienceJoin(
+        config: TestConfiguration,
+        engine: RtcEngineEx,
+        audienceIndex: Int,
+        gapMs: Long
+    ) {
+        val r = Runnable {
+            if (hostCycleAborted) return@Runnable
+            joinOneNumericAudience(config, engine, audienceIndex)
+            if (audienceIndex < config.audiencesCount - 1) {
+                val next = Runnable {
+                    scheduleAudienceJoin(config, engine, audienceIndex + 1, gapMs)
+                }
+                scheduledRunnables.add(next)
+                mainHandler.postDelayed(next, gapMs)
+            } else {
+                remoteVideoDisplayConnection = pickConnectionForRemoteVideoDisplay(config)
+                markRemoteVideoBindingsReady()
+            }
+        }
+        scheduledRunnables.add(r)
+        mainHandler.post(r)
+    }
+
+    private fun joinOneNumericAudience(config: TestConfiguration, engine: RtcEngineEx, audienceIndex: Int) {
+        val token = config.token.trim().ifEmpty { null }
+        val channel = config.channelName.trim()
+        val connection = RtcConnection().apply {
+            channelId = channel
+            localUid = nextAudienceUid
+        }
+        nextAudienceUid += 1
+        val options = buildAudienceMediaOptions(config)
+        val code = engine.joinChannelEx(token, connection, options, agoraHandler)
+        if (code != 0) {
+            appendLog("joinChannelEx (audience $audienceIndex) failed: $code")
+        } else {
+            connectionSlots[config.hostsCount + audienceIndex] = connection
+        }
+    }
+
+    private fun joinWithNumericUidsSync(config: TestConfiguration, engine: RtcEngineEx) {
+        val token = config.token.trim().ifEmpty { null }
+        val channel = config.channelName.trim()
+        var nextUid = if (config.uidStart == 0) 100_000 else config.uidStart
+
+        connectionSlots = arrayOfNulls(config.hostsCount + config.audiencesCount)
+        for (hostIndex in 0 until config.hostsCount) {
+            val connection = RtcConnection().apply {
+                channelId = channel
+                localUid = nextUid
+            }
+            hostUidAtIndex[hostIndex] = nextUid
+            nextUid += 1
+
+            val options = buildHostMediaOptions(config, hostIndex)
+            val code = engine.joinChannelEx(token, connection, options, agoraHandler)
+            if (code != 0) {
+                appendLog("joinChannelEx (host $hostIndex) failed: $code")
+            } else {
+                connectionSlots[hostIndex] = connection
             }
         }
 
@@ -377,12 +522,9 @@ class AgoraBroadcaster(private val appContext: Context) {
             if (code != 0) {
                 appendLog("joinChannelEx (audience $audienceIndex) failed: $code")
             } else {
-                activeConnections.add(connection)
+                connectionSlots[config.hostsCount + audienceIndex] = connection
             }
         }
-
-        remoteVideoDisplayConnection = pickConnectionForRemoteVideoDisplay(config)
-        markRemoteVideoBindingsReady()
     }
 
     private fun joinWithStringAccounts(config: TestConfiguration, engine: RtcEngineEx) {
@@ -393,7 +535,7 @@ class AgoraBroadcaster(private val appContext: Context) {
         val channel = config.channelName.trim()
         val appId = config.appId.trim()
 
-        pendingConnectionSlots = Array(total) { null }
+        connectionSlots = arrayOfNulls(total)
 
         for (hostIndex in 0 until config.hostsCount) {
             val account = config.stringAccountForHost(hostIndex)
@@ -419,12 +561,154 @@ class AgoraBroadcaster(private val appContext: Context) {
     }
 
     private fun tryFinalizeStringUidConnections(config: TestConfiguration) {
-        if (pendingConnectionSlots.isEmpty() || pendingConnectionSlots.any { it == null }) return
-        activeConnections.clear()
-        activeConnections.addAll(pendingConnectionSlots.filterNotNull())
-        pendingConnectionSlots = emptyArray()
+        if (connectionSlots.isEmpty() || connectionSlots.any { it == null }) return
+        awaitingStringUidFinalization = false
         remoteVideoDisplayConnection = pickConnectionForRemoteVideoDisplay(config)
+        startHostCycleLoopsIfNeeded(config)
         markRemoteVideoBindingsReady()
+    }
+
+    private fun startHostCycleLoopsIfNeeded(config: TestConfiguration) {
+        if (!config.hostCyclingEnabled() || hostCycleAborted) return
+        appendLog(
+            "Host cycling: stagger ${config.hostStaggerOffsetSec}s, " +
+                "publish min ${config.hostPublishDurationSec}s, rejoin gap min ${config.hostRejoinIntervalSec}s"
+        )
+        for (hostIndex in 0 until config.hostsCount) {
+            val staggerMs = (config.hostStaggerOffsetSec * 1000 * hostIndex).toLong().coerceAtLeast(0)
+            val r = Runnable {
+                if (hostCycleAborted) return@Runnable
+                runHostCycleLoop(config, hostIndex)
+            }
+            scheduledRunnables.add(r)
+            mainHandler.postDelayed(r, staggerMs)
+        }
+    }
+
+    private fun runHostCycleLoop(config: TestConfiguration, hostIndex: Int) {
+        val firstPublishMs = cyclePublishMs(config)
+        val r = Runnable {
+            if (hostCycleAborted) return@Runnable
+            hostCycleLeaveRejoinAndRepeat(config, hostIndex)
+        }
+        scheduledRunnables.add(r)
+        mainHandler.postDelayed(r, firstPublishMs)
+    }
+
+    private fun hostCycleLeaveRejoinAndRepeat(config: TestConfiguration, hostIndex: Int) {
+        if (hostCycleAborted) return
+        val engine = engineEx ?: return
+        val conn = connectionSlots.getOrNull(hostIndex) ?: return
+        hostPublishingActive[hostIndex] = false
+        engine.leaveChannelEx(conn)
+        connectionSlots[hostIndex] = null
+        appendLog("Host $hostIndex left channel (cycling)")
+
+        val rejoinMs = cycleRejoinMs(config)
+        val rAfterGap = Runnable rAfterGap@{
+            if (hostCycleAborted) return@rAfterGap
+            if (config.useStringUid) {
+                enqueueStringHostRejoinForCycle(config, hostIndex)
+            } else {
+                rejoinHostAtIndex(config, hostIndex)
+                hostPublishingActive[hostIndex] = true
+                val publishMs = cyclePublishMs(config)
+                val rNext = Runnable rNext@{
+                    if (hostCycleAborted) return@rNext
+                    hostCycleLeaveRejoinAndRepeat(config, hostIndex)
+                }
+                scheduledRunnables.add(rNext)
+                mainHandler.postDelayed(rNext, publishMs)
+            }
+        }
+        scheduledRunnables.add(rAfterGap)
+        mainHandler.postDelayed(rAfterGap, rejoinMs)
+    }
+
+    private fun enqueueStringHostRejoinForCycle(config: TestConfiguration, hostIndex: Int) {
+        val publishMsRunnable = Runnable publishMsRunnable@{
+            if (hostCycleAborted) return@publishMsRunnable
+            hostPublishingActive[hostIndex] = true
+            val publishMs = cyclePublishMs(config)
+            val rNext = Runnable rNextCycle@{
+                if (hostCycleAborted) return@rNextCycle
+                hostCycleLeaveRejoinAndRepeat(config, hostIndex)
+            }
+            scheduledRunnables.add(rNext)
+            mainHandler.postDelayed(rNext, publishMs)
+        }
+        stringRejoinQueue.addLast(PendingStringRejoin(config, hostIndex, publishMsRunnable))
+        drainStringRejoinQueue()
+    }
+
+    private fun drainStringRejoinQueue() {
+        if (stringRejoinInFlight != null) return
+        val pending = stringRejoinQueue.removeFirstOrNull() ?: return
+        stringRejoinInFlight = pending
+        executeStringRejoin(pending)
+    }
+
+    private fun executeStringRejoin(pending: PendingStringRejoin) {
+        val engine = engineEx ?: run {
+            stringRejoinInFlight = null
+            drainStringRejoinQueue()
+            return
+        }
+        val config = pending.config
+        val hostIndex = pending.hostIndex
+        val token = config.token.trim().ifEmpty { null }
+        val channel = config.channelName.trim()
+        val appId = config.appId.trim()
+        val account = config.stringAccountForHost(hostIndex)
+        engine.registerLocalUserAccount(appId, account)
+        val options = buildHostMediaOptions(config, hostIndex)
+        val code = engine.joinChannelWithUserAccountEx(token, channel, account, options, agoraHandler)
+        if (code != 0) {
+            appendLog("Host $hostIndex string rejoin failed: $code")
+            stringRejoinInFlight = null
+            drainStringRejoinQueue()
+        }
+    }
+
+    private fun rejoinHostAtIndex(config: TestConfiguration, hostIndex: Int) {
+        val engine = engineEx ?: return
+        val token = config.token.trim().ifEmpty { null }
+        val channel = config.channelName.trim()
+        val uid = hostUidAtIndex.getOrNull(hostIndex) ?: return
+        val connection = RtcConnection().apply {
+            channelId = channel
+            localUid = uid
+        }
+        val options = buildHostMediaOptions(config, hostIndex)
+        val code = engine.joinChannelEx(token, connection, options, agoraHandler)
+        if (code != 0) {
+            appendLog("Host $hostIndex rejoin failed: $code")
+            return
+        }
+        connectionSlots[hostIndex] = connection
+        appendLog("Host $hostIndex rejoined channel (cycling)")
+        if (config.publishCamera && !usesReplicateCustomVideo(config) && hostIndex == 0) {
+            engine.startPreview()
+        }
+    }
+
+    private fun cyclePublishMs(config: TestConfiguration): Long {
+        val minS = config.hostPublishDurationSec.coerceAtLeast(0.0)
+        if (config.hostRandomTiming && config.hostPublishMaxSec > minS) {
+            val ms = Random.nextDouble(minS, config.hostPublishMaxSec) * 1000.0
+            return max(1L, ms.toLong())
+        }
+        val raw = (minS * 1000).toLong()
+        return if (raw <= 0L) 1L else raw
+    }
+
+    private fun cycleRejoinMs(config: TestConfiguration): Long {
+        val minS = config.hostRejoinIntervalSec.coerceAtLeast(0.0)
+        if (config.hostRandomTiming && config.hostRejoinMaxSec > minS) {
+            val ms = Random.nextDouble(minS, config.hostRejoinMaxSec) * 1000.0
+            return max(0L, ms.toLong())
+        }
+        return (minS * 1000).toLong().coerceAtLeast(0L)
     }
 
     private fun markRemoteVideoBindingsReady() {
@@ -432,10 +716,7 @@ class AgoraBroadcaster(private val appContext: Context) {
     }
 
     private fun buildHostMediaOptions(config: TestConfiguration, hostIndex: Int): ChannelMediaOptions {
-        val replicateCustomVideo =
-            config.publishCamera && config.hostsCount >= 2 &&
-                config.replicateCameraToAllHostsViaCustomVideo &&
-                sharedCustomVideoTrackIds.size == config.hostsCount
+        val replicateCustomVideo = usesReplicateCustomVideo(config)
 
         return ChannelMediaOptions().apply {
             channelProfile = Constants.CHANNEL_PROFILE_LIVE_BROADCASTING
@@ -500,14 +781,14 @@ class AgoraBroadcaster(private val appContext: Context) {
         }
 
     private fun pickConnectionForRemoteVideoDisplay(config: TestConfiguration): RtcConnection? {
-        if (activeConnections.isEmpty()) return null
+        if (connectionSlots.isEmpty()) return null
         if (config.audiencesCount > 0) {
             val firstAudienceIndex = config.hostsCount
-            if (firstAudienceIndex < activeConnections.size) {
-                return activeConnections[firstAudienceIndex]
+            if (firstAudienceIndex < connectionSlots.size) {
+                return connectionSlots[firstAudienceIndex]
             }
         }
-        return activeConnections.firstOrNull()
+        return connectionSlots.firstOrNull { it != null }
     }
 
     fun setupRemoteVideo(uid: Int, view: SurfaceView) {
@@ -528,7 +809,7 @@ class AgoraBroadcaster(private val appContext: Context) {
     private fun startSharedCameraVideoIfNeeded(configuration: TestConfiguration) {
         val engine = rtcEngine ?: return
         if (!configuration.publishCamera ||
-            configuration.hostsCount < 2 ||
+            configuration.hostsCount < 1 ||
             !configuration.replicateCameraToAllHostsViaCustomVideo ||
             sharedCustomVideoTrackIds.size != configuration.hostsCount
         ) {
@@ -571,6 +852,7 @@ class AgoraBroadcaster(private val appContext: Context) {
 
         syntheticAudioTrackIds.forEachIndexed { idx, trackId ->
             if (idx >= tonePhases.size) return@forEachIndexed
+            if (idx < hostPublishingActive.size && !hostPublishingActive[idx]) return@forEachIndexed
             val frequency = 440.0 + (idx % 24) * 20.0
             var phase = tonePhases[idx]
             val buffer = ByteBuffer.allocateDirect(samples * 2)

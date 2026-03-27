@@ -219,7 +219,7 @@ private fun BroadcasterApp() {
                     onCheckedChange = { config = config.copy(publishCamera = it) }
                 )
             }
-            if (config.hostsCount >= 2 && config.publishCamera) {
+            if (config.hostsCount >= 1 && config.publishCamera) {
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -233,6 +233,11 @@ private fun BroadcasterApp() {
                         }
                     )
                 }
+                Text(
+                    "Default: on. Resolution and frame rate below apply to the encoder and shared capture.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             if (config.hostsCount > 0 && config.publishCamera) {
                 EnumDropdown(
@@ -250,6 +255,104 @@ private fun BroadcasterApp() {
                     onSelect = { config = config.copy(videoFrameRate = it) }
                 )
             }
+
+            SectionTitle("Host cycling")
+            Text(
+                "Empty publish duration = no cycling. Works with numeric UID or string user accounts.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedTextField(
+                value = if (config.hostPublishDurationSec == 0.0) "" else config.hostPublishDurationSec.toString(),
+                onValueChange = { v ->
+                    config = config.copy(
+                        hostPublishDurationSec = v.toDoubleOrNull() ?: 0.0
+                    )
+                },
+                label = { Text("Publish duration before leave (s), empty = off") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            OutlinedTextField(
+                value = config.hostRejoinIntervalSec.toString(),
+                onValueChange = { v ->
+                    config = config.copy(hostRejoinIntervalSec = v.toDoubleOrNull() ?: 0.0)
+                },
+                label = { Text("Rejoin gap after leave (s)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            OutlinedTextField(
+                value = config.hostStaggerOffsetSec.toString(),
+                onValueChange = { v ->
+                    config = config.copy(hostStaggerOffsetSec = v.toDoubleOrNull() ?: 0.0)
+                },
+                label = { Text("Stagger offset (host N waits N × s)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Randomize timing (min/max)")
+                Switch(
+                    checked = config.hostRandomTiming,
+                    onCheckedChange = { config = config.copy(hostRandomTiming = it) }
+                )
+            }
+            if (config.hostRandomTiming) {
+                OutlinedTextField(
+                    value = if (config.hostPublishMaxSec == 0.0) "" else config.hostPublishMaxSec.toString(),
+                    onValueChange = { v ->
+                        config = config.copy(hostPublishMaxSec = v.toDoubleOrNull() ?: 0.0)
+                    },
+                    label = { Text("Publish duration max (s)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = if (config.hostRejoinMaxSec == 0.0) "" else config.hostRejoinMaxSec.toString(),
+                    onValueChange = { v ->
+                        config = config.copy(hostRejoinMaxSec = v.toDoubleOrNull() ?: 0.0)
+                    },
+                    label = { Text("Rejoin gap max (s)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+            }
+
+            SectionTitle("Audience join interval")
+            OutlinedTextField(
+                value = if (config.audienceJoinIntervalSec == 0.0) "" else config.audienceJoinIntervalSec.toString(),
+                onValueChange = { v ->
+                    config = config.copy(audienceJoinIntervalSec = v.toDoubleOrNull() ?: 0.0)
+                },
+                label = { Text("Seconds between audience joins (0 = all at once)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            Text(
+                "Ignored for string user accounts (all join at once).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            SectionTitle("Geofence (engine union)")
+            OutlinedTextField(
+                value = config.geoRegionsCsv,
+                onValueChange = { config = config.copy(geoRegionsCsv = it) },
+                label = { Text("Regions (comma-separated)") },
+                placeholder = { Text("e.g. GLOBAL,NORTH_AMERICA or US,EUROPE") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            Text(
+                "Same keys as the web app. Native applies a bitmask at engine init (not per-audience round robin).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
             SectionTitle("Audio options")
             EnumDropdown(
